@@ -3,8 +3,10 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use axum::{
+    body::Body,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
     routing::{delete, get, post, put},
     Json, Router,
 };
@@ -185,6 +187,119 @@ fn requested_model(body: &Value) -> Option<&str> {
     body.get("model").and_then(|v| v.as_str())
 }
 
+fn wants_stream(body: &Value) -> bool {
+    body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+fn sse_response(text: String) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "text/event-stream")
+        .header("cache-control", "no-cache")
+        .body(Body::from(text))
+        .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+fn anthropic_stream_body(model_id: &str, prompt: u64, completion: u64) -> String {
+    let msg_id = format!("msg_{}", now_secs());
+    let text = "freeflowpack-rust simulated response";
+    let events: Vec<(&str, Value)> = vec![
+        (
+            "message_start",
+            json!({
+                "type": "message_start",
+                "message": {
+                    "id": msg_id,
+                    "type": "message",
+                    "role": "assistant",
+                    "model": model_id,
+                    "content": [],
+                    "stop_reason": Value::Null,
+                    "stop_sequence": Value::Null,
+                    "usage": { "input_tokens": prompt, "output_tokens": 0 }
+                }
+            }),
+        ),
+        (
+            "content_block_start",
+            json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": { "type": "text", "text": "" }
+            }),
+        ),
+        ("ping", json!({ "type": "ping" })),
+        (
+            "content_block_delta",
+            json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": { "type": "text_delta", "text": text }
+            }),
+        ),
+        (
+            "content_block_stop",
+            json!({ "type": "content_block_stop", "index": 0 }),
+        ),
+        (
+            "message_delta",
+            json!({
+                "type": "message_delta",
+                "delta": { "stop_reason": "end_turn", "stop_sequence": Value::Null },
+                "usage": { "output_tokens": completion }
+            }),
+        ),
+        ("message_stop", json!({ "type": "message_stop" })),
+    ];
+    events
+        .iter()
+        .map(|(name, data)| {
+            format!(
+                "event: {}\ndata: {}\n\n",
+                name,
+                serde_json::to_string(data).unwrap_or_default()
+            )
+        })
+        .collect()
+}
+
+fn openai_stream_body(model_id: &str, prompt: u64, completion: u64) -> String {
+    let id = format!("chatcmpl-{}", now_secs());
+    let created = now_secs();
+    let first = json!({
+        "id": id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model_id,
+        "choices": [{
+            "index": 0,
+            "delta": { "role": "assistant", "content": "freeflowpack-rust simulated response" },
+            "finish_reason": Value::Null
+        }]
+    });
+    let last = json!({
+        "id": id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model_id,
+        "choices": [{
+            "index": 0,
+            "delta": {},
+            "finish_reason": "stop"
+        }],
+        "usage": {
+            "prompt_tokens": prompt,
+            "completion_tokens": completion,
+            "total_tokens": prompt + completion
+        }
+    });
+    format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        serde_json::to_string(&first).unwrap_or_default(),
+        serde_json::to_string(&last).unwrap_or_default()
+    )
+}
+
 #[axum::debug_handler]
 async fn health_handler(State(state): State<AppState>) -> Json<Value> {
     let keys_count = state.api_store.lock().map(|s| s.keys.len()).unwrap_or(0);
@@ -213,8 +328,10 @@ async fn models_handler(
         .map(|m| {
             json!({
                 "id": m.id,
+                "type": "model",
                 "object": "model",
                 "created": 0,
+                "created_at": "1970-01-01T00:00:00Z",
                 "owned_by": m.source,
                 "display_name": m.name,
                 "context_window": m.context_window,
@@ -228,6 +345,7 @@ async fn models_handler(
         Json(json!({
             "object": "list",
             "data": catalog,
+            "has_more": false,
             "first_id": state.models.first().map(|m| m.id.clone()),
             "last_id": state.models.last().map(|m| m.id.clone())
         })),
@@ -240,13 +358,16 @@ async fn openai_chat_completions_handler(
     Query(query): Query<QueryParams>,
     headers: HeaderMap,
     Json(body): Json<Value>,
-) -> (StatusCode, Json<Value>) {
+) -> Response {
     if !is_authorized(&state, &query, &headers) {
-        return forbidden();
+        return forbidden().into_response();
     }
     let model = model_for(&state, requested_model(&body));
     let prompt = estimate_tokens(&body);
     let completion = 20u64;
+    if wants_stream(&body) {
+        return sse_response(openai_stream_body(&model.id, prompt, completion));
+    }
     (
         StatusCode::OK,
         Json(json!({
@@ -269,6 +390,7 @@ async fn openai_chat_completions_handler(
             }
         })),
     )
+        .into_response()
 }
 
 #[axum::debug_handler]
@@ -277,13 +399,16 @@ async fn anthropic_messages_handler(
     Query(query): Query<QueryParams>,
     headers: HeaderMap,
     Json(body): Json<Value>,
-) -> (StatusCode, Json<Value>) {
+) -> Response {
     if !is_authorized(&state, &query, &headers) {
-        return forbidden();
+        return forbidden().into_response();
     }
     let model = model_for(&state, requested_model(&body));
     let prompt = estimate_tokens(&body);
     let completion = ((prompt / 2) + 10).max(10);
+    if wants_stream(&body) {
+        return sse_response(anthropic_stream_body(&model.id, prompt, completion));
+    }
     (
         StatusCode::OK,
         Json(json!({
@@ -303,6 +428,7 @@ async fn anthropic_messages_handler(
             }
         })),
     )
+        .into_response()
 }
 
 #[axum::debug_handler]
